@@ -49,11 +49,24 @@
     }
     return null;
   }
+  const one = (x) => (x.weight ? x.weight + ' kg × ' : '') + (x.reps === '' || x.reps == null ? '–' : x.reps);
+  // "R1: 14 kg × 12, 16 kg × 8 · R2: …"; sets from one round sit together
+  function fmtSets(list, sep) {
+    const rounds = []; const by = {};
+    list.forEach((x) => { const r = x.round == null ? '' : x.round; if (!by[r]) { by[r] = []; rounds.push(r); } by[r].push(x); });
+    // identical sets in a row read as "3 sets of 10"
+    const join = (xs) => {
+      const out = [];
+      xs.forEach((x) => { const t = one(x); const l = out[out.length - 1]; if (l && l.t === t) l.n++; else out.push({ t, n: 1 }); });
+      return out.map((o) => (o.n > 1 ? o.n + ' sets of ' + o.t : o.t)).join(', ');
+    };
+    if (rounds.length === 1 && rounds[0] === '') return join(by['']);
+    return rounds.map((r) => (r === '' ? '' : 'R' + r + ': ') + join(by[r])).join(sep || ' · ');
+  }
   function lastSummary(exId) {
     const l = lastSets(exId);
     if (!l) return '';
-    const parts = l.sets.map((x) => (x.weight ? x.weight + ' kg × ' : '') + (x.reps || '–'));
-    return 'Last time: ' + parts.join(', ');
+    return 'Last time: ' + fmtSets(l.sets);
   }
   function hint(exId) {
     const e = EX[exId]; const l = lastSets(exId);
@@ -194,7 +207,7 @@
       if (sets.length || n) hist.push({ s: sessions[i], sets, n });
     }
     if (hist.length) {
-      h += '<h3 class="sect">Your history</h3><div class="hist">' + hist.map((x) => `<div><b>${dateStr(x.s.startedAt)}</b> ${x.sets.map((y) => (y.weight ? y.weight + ' kg × ' : '') + (y.reps || '–')).join(', ')}${x.n ? `<small>${esc(x.n)}</small>` : ''}</div>`).join('') + '</div>';
+      h += '<h3 class="sect">Your history</h3><div class="hist">' + hist.map((x) => `<div><b>${dateStr(x.s.startedAt)}</b> ${esc(fmtSets(x.sets))}${x.n ? `<small>${esc(x.n)}</small>` : ''}</div>`).join('') + '</div>';
     }
     return h;
   };
@@ -240,7 +253,7 @@
     const by = {};
     s.sets.forEach((x) => { (by[x.exId] = by[x.exId] || []).push(x); });
     Object.keys(s.exNotes || {}).forEach((k) => { by[k] = by[k] || []; });
-    h += '<div class="list">' + Object.keys(by).map((id) => `<div class="hrow static">${thumb(id, EX[id].frames.length > 1 ? 1 : 0)}<div><b>${esc(EX[id].name)}</b><small>${by[id].map((y) => 'R' + y.round + ': ' + (y.weight ? y.weight + ' kg × ' : '') + (y.reps || '–')).join(' · ') || 'No sets logged'}</small>${s.exNotes && s.exNotes[id] ? `<small class="last">${esc(s.exNotes[id])}</small>` : ''}</div></div>`).join('') + '</div>';
+    h += '<div class="list">' + Object.keys(by).map((id) => `<div class="hrow static">${thumb(id, EX[id].frames.length > 1 ? 1 : 0)}<div><b>${esc(EX[id].name)}</b><small>${esc(fmtSets(by[id])) || 'No sets logged'}</small>${s.exNotes && s.exNotes[id] ? `<small class="last">${esc(s.exNotes[id])}</small>` : ''}</div></div>`).join('') + '</div>';
     h += `<button class="primary big share" data-act="share" data-id="${s.id}">${s.shared ? 'Share again with Claude' : 'Share with Claude'}</button><p class="sub center">Send it to your chat with Claude, and Claude adds it to your Workout log sheet.</p>`;
     h += `<div class="actions"><span class="badge ${s.synced || s.shared ? 'ok' : ''}">${s.synced ? 'Synced ' + dateStr(s.synced) : s.shared ? 'Shared ' + dateStr(s.shared) : 'Not sent yet'}</span><button class="ghost danger" data-act="del-session" data-id="${s.id}">Delete from phone</button></div>`;
     return h;
@@ -346,29 +359,79 @@
     if (s.kind === 'rest' && idx > 0 && run.steps[idx - 1].log) return idx - 1;
     return null;
   }
+  // run.sets[stepIdx] = { exId, round, entries: [{ reps, weight }] }
+  const entriesOf = (x) => (!x ? [] : x.entries ? x.entries : [{ reps: x.reps, weight: x.weight }]);
   function prefill(exId, round) {
-    // this session's earlier round first, then history
+    // this session's latest earlier round first, then the same round last time
     const mine = Object.values(run.sets).filter((x) => x.exId === exId && x.round < round).sort((a, b) => b.round - a.round)[0];
-    const hist = lastSets(exId, run.id);
-    const h = hist && (hist.sets.find((x) => x.round === round) || hist.sets[hist.sets.length - 1]);
-    return { weight: mine ? mine.weight : h ? h.weight : '', repsHint: mine ? mine.reps : h ? h.reps : '' };
+    let prev = entriesOf(mine).map((e) => ({ reps: e.reps, weight: e.weight }));
+    if (!prev.length) {
+      const hist = lastSets(exId, run.id);
+      if (hist) {
+        const same = hist.sets.filter((x) => x.round === round);
+        const lastRound = hist.sets.filter((x) => x.round === hist.sets[hist.sets.length - 1].round);
+        prev = (same.length ? same : lastRound).map((x) => ({ reps: x.reps, weight: x.weight }));
+      }
+    }
+    return { prev, weight: prev.length ? prev[0].weight : '' };
   }
   function sessionSummary(exId, round) {
-    const mine = Object.values(run.sets).filter((x) => x.exId === exId && x.round < round).sort((a, b) => a.round - b.round);
-    if (!mine.length) return '';
-    return 'Today: ' + mine.map((x) => (x.weight ? x.weight + ' kg × ' : '') + (x.reps || '–')).join(', ');
+    const mine = [];
+    Object.values(run.sets).filter((x) => x.exId === exId && x.round < round).sort((a, b) => a.round - b.round)
+      .forEach((x) => entriesOf(x).forEach((e) => mine.push({ round: x.round, reps: e.reps, weight: e.weight })));
+    return mine.length ? 'Today: ' + fmtSets(mine) : '';
+  }
+  function readRows() {
+    return Array.from(document.querySelectorAll('#logbox .setrow')).map((row) => {
+      const r = row.querySelector('.in-reps'), w = row.querySelector('.in-weight');
+      const rv = r ? r.value.trim() : '', wv = w ? w.value.trim() : '';
+      return { reps: rv === '' ? '' : +rv, weight: wv === '' ? '' : +wv };
+    });
   }
   function saveLogInputs() {
     const box = $('#logbox'); if (!box || !run) return;
     const wi = +box.dataset.idx;
     const s = run.steps[wi];
-    const reps = $('#in-reps') ? $('#in-reps').value.trim() : '';
-    const weight = $('#in-weight') ? $('#in-weight').value.trim() : '';
-    // a round counts as logged once reps are entered, or the weight was changed by hand
-    if (reps || (weight && box.dataset.touched)) run.sets[wi] = { exId: s.exId, round: s.round, reps: reps ? +reps : '', weight: weight ? +weight : '' };
+    // a set counts as logged once reps are entered, or the weight was changed by hand
+    const entries = readRows().filter((e) => e.reps !== '' || (e.weight !== '' && box.dataset.touched));
+    if (entries.length) run.sets[wi] = { exId: s.exId, round: s.round, entries };
     else delete run.sets[wi];
     const n = $('#in-note'); if (n) { const v = n.value.trim(); if (v) run.exNotes[s.exId] = v; else delete run.exNotes[s.exId]; }
     persistRun();
+  }
+  function setRowsHtml(we, rows, pf) {
+    const unitTime = we.unit === 'time';
+    return rows.map((e, k) => `<div class="setrow${we.weight ? '' : ' noweight'}" data-k="${k}">
+        <span class="setno">${k + 1}</span>
+        ${unitTime ? '' : `<div class="stp"><div><button data-act="adj" data-k="${k}" data-f="in-reps" data-d="-1" aria-label="Fewer reps">−</button><input class="in-reps" type="number" inputmode="numeric" min="0" max="500" aria-label="Reps, set ${k + 1}" placeholder="${esc((pf.prev[k] && pf.prev[k].reps) || (k && rows[k - 1].reps) || '0')}" value="${esc(e.reps == null ? '' : e.reps)}"><button data-act="adj" data-k="${k}" data-f="in-reps" data-d="1" aria-label="More reps">+</button></div></div>`}
+        ${we.weight ? `<div class="stp"><div><button data-act="adj" data-k="${k}" data-f="in-weight" data-d="-1" aria-label="Less weight">−</button><input class="in-weight" type="number" inputmode="decimal" step="0.5" min="0" max="300" aria-label="Weight in kg, set ${k + 1}" placeholder="0" value="${esc(e.weight == null ? '' : e.weight)}"><button data-act="adj" data-k="${k}" data-f="in-weight" data-d="1" aria-label="More weight">+</button></div></div>` : ''}
+        ${k ? `<button class="setdel" data-act="del-set" data-k="${k}" aria-label="Remove set ${k + 1}">✕</button>` : '<span class="setdel"></span>'}
+      </div>`).join('');
+  }
+  function logboxHtml(wi, isRest) {
+    const ws = run.steps[wi], we = EX[ws.exId];
+    const cur = entriesOf(run.sets[wi]);
+    const pf = prefill(ws.exId, ws.round);
+    const rows = cur.length ? cur.map((e) => Object.assign({}, e)) : [{ reps: '', weight: pf.weight }];
+    const unitTime = we.unit === 'time';
+    const sameTxt = pf.prev.length ? fmtSets(pf.prev) : '';
+    const repsLabel = 'Reps' + (we.perSide ? (WK.SWITCH_HALF[ws.exId] ? ' per side' : ' total') : '');
+    return `<div id="logbox" class="logbox" data-idx="${wi}"${run.sets[wi] ? ' data-touched="1"' : ''}>
+        <div class="loghead"><b>${isRest ? 'Log ' + esc(we.name) : 'Log this round'}</b><small>${esc(sessionSummary(ws.exId, ws.round) || lastSummary(ws.exId) || 'First time: log what you did')}</small></div>
+        ${unitTime ? '' : `<div class="sethead${we.weight ? '' : ' noweight'}"><span class="setno">Set</span><span>${repsLabel}</span>${we.weight ? '<span>Weight (kg)</span>' : ''}<span class="setdel"></span></div>
+        <div class="setlist">${setRowsHtml(we, rows, pf)}</div>
+        <div class="setacts"><button class="link" data-act="add-set">+ Add a set</button>${sameTxt ? `<button class="link" data-act="same">Same as before (${esc(sameTxt)})</button>` : ''}</div>`}
+        ${hint(ws.exId) && ws.round === 1 ? `<p class="hint">${esc(hint(ws.exId))}</p>` : ''}
+        <label class="notelab" for="in-note">Note for ${esc(we.name)}</label>
+        <textarea id="in-note" rows="2" placeholder="How it felt, form, machine settings…">${esc(run.exNotes[ws.exId] || '')}</textarea>
+      </div>`;
+  }
+  function redrawLog(rows) {
+    const box = $('#logbox'); if (!box) return;
+    const wi = +box.dataset.idx;
+    const we = EX[run.steps[wi].exId];
+    const list = box.querySelector('.setlist'); if (!list) return;
+    list.innerHTML = setRowsHtml(we, rows, prefill(run.steps[wi].exId, run.steps[wi].round));
   }
 
   VIEWS.player = function () {
@@ -386,22 +449,7 @@
     const wi = workIdxFor(run.idx);
     let log = '';
     if (wi != null) {
-      const ws = run.steps[wi], we = EX[ws.exId];
-      const cur = run.sets[wi] || {};
-      const pf = prefill(ws.exId, ws.round);
-      const w = cur.weight !== undefined && cur.weight !== '' ? cur.weight : pf.weight;
-      const unitTime = we.unit === 'time';
-      log = `<div id="logbox" class="logbox" data-idx="${wi}"${run.sets[wi] ? ' data-touched="1"' : ''}>
-        <div class="loghead"><b>${isRest ? 'Log ' + esc(we.name) : 'Log this round'}</b><small>${esc(sessionSummary(ws.exId, ws.round) || lastSummary(ws.exId) || 'First time: log what you did')}</small></div>
-        <div class="steppers">
-          ${unitTime ? '' : `<div class="stp"><label for="in-reps">Reps${we.perSide ? (WK.SWITCH_HALF[ws.exId] ? ' (per side)' : ' (total)') : ''}</label><div><button data-act="adj" data-f="in-reps" data-d="-1" aria-label="Fewer reps">−</button><input id="in-reps" type="number" inputmode="numeric" min="0" max="200" placeholder="${esc(pf.repsHint || '0')}" value="${esc(cur.reps == null ? '' : cur.reps)}"><button data-act="adj" data-f="in-reps" data-d="1" aria-label="More reps">+</button></div></div>`}
-          ${we.weight ? `<div class="stp"><label for="in-weight">Weight (kg)</label><div><button data-act="adj" data-f="in-weight" data-d="-1" aria-label="Less weight">−</button><input id="in-weight" type="number" inputmode="decimal" step="0.5" min="0" max="300" placeholder="0" value="${esc(w)}"><button data-act="adj" data-f="in-weight" data-d="1" aria-label="More weight">+</button></div></div>` : ''}
-        </div>
-        ${!unitTime && pf.repsHint ? `<button class="link" data-act="same" data-v="${esc(pf.repsHint)}">Same reps as before (${esc(pf.repsHint)})</button>` : ''}
-        ${hint(ws.exId) && ws.round === 1 ? `<p class="hint">${esc(hint(ws.exId))}</p>` : ''}
-        <label class="notelab" for="in-note">Note for ${esc(we.name)}</label>
-        <textarea id="in-note" rows="2" placeholder="How it felt, form, machine settings…">${esc(run.exNotes[ws.exId] || '')}</textarea>
-      </div>`;
+      log = logboxHtml(wi, isRest);
     } else if (s.kind === 'work') {
       log = `<div id="notebox" class="logbox"><label class="notelab" for="in-note2">Note for ${esc(e.name)}</label><textarea id="in-note2" data-ex="${s.exId}" rows="2" placeholder="Machine level, speed, how it felt…">${esc(run.exNotes[s.exId] || '')}</textarea></div>`;
     }
@@ -444,10 +492,10 @@
     go('finish');
   }
   VIEWS.finish = function () {
-    const sets = Object.values(run.sets).filter((x) => x.reps || x.weight);
+    const sets = []; Object.values(run.sets).forEach((x) => entriesOf(x).forEach((e) => sets.push(e)));
     const vol = sets.reduce((a, x) => a + (+x.reps || 0) * (+x.weight || 0), 0);
     return `<header class="hero center"><div class="done">✓</div><h1>Nice work</h1><p class="sub">${esc(run.name)} · ${Math.round(run.activeSecs / 60)} min</p></header>
-      <div class="stats"><div><b>${sets.length}</b><small>rounds logged</small></div><div><b>${vol ? Math.round(vol) + ' kg' : '–'}</b><small>total lifted</small></div><div><b>${Object.keys(run.exNotes).length}</b><small>notes</small></div></div>
+      <div class="stats"><div><b>${sets.length}</b><small>sets logged</small></div><div><b>${vol ? Math.round(vol) + ' kg' : '–'}</b><small>total lifted</small></div><div><b>${Object.keys(run.exNotes).length}</b><small>notes</small></div></div>
       <section class="panel"><h3>How hard was it?</h3><div class="rpe">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<button data-act="rpe" data-v="${n}" class="${run.rpe === n ? 'on' : ''}">${n}</button>`).join('')}</div><p class="sub">1 is very easy, 10 is all-out.</p>
       <div class="field"><label for="in-snote">Workout note</label><textarea id="in-snote" rows="3" placeholder="Energy, sleep, the gym, anything worth remembering…">${esc(run.note || '')}</textarea></div></section>
       <div class="sticky"><button class="primary big" data-act="save">Save workout</button><button class="link danger" data-act="discard">Discard</button></div>`;
@@ -455,8 +503,12 @@
 
   function saveRun() {
     const n = $('#in-snote'); run.note = n ? n.value.trim() : run.note;
-    const sets = Object.keys(run.sets).map((k) => Object.assign({ step: +k }, run.sets[k])).filter((x) => x.reps || x.weight).sort((a, b) => a.step - b.step);
-    const rec = { id: run.id, tplId: run.tplId, name: run.name, minutes: run.minutes, equip: run.equip, cardio: run.cardio, startedAt: run.startedAt, finishedAt: new Date().toISOString(), activeSecs: Math.round(run.activeSecs), rpe: run.rpe || null, note: run.note || '', sets: sets.map((x) => ({ step: x.step, exId: x.exId, round: x.round, reps: x.reps, weight: x.weight })), exNotes: run.exNotes, synced: null };
+    const sets = [];
+    Object.keys(run.sets).map(Number).sort((a, b) => a - b).forEach((k) => {
+      const x = run.sets[k];
+      entriesOf(x).filter((e) => e.reps !== '' || e.weight !== '').forEach((e, i) => sets.push({ step: k, set: i + 1, exId: x.exId, round: x.round, reps: e.reps, weight: e.weight }));
+    });
+    const rec = { id: run.id, tplId: run.tplId, name: run.name, minutes: run.minutes, equip: run.equip, cardio: run.cardio, startedAt: run.startedAt, finishedAt: new Date().toISOString(), activeSecs: Math.round(run.activeSecs), rpe: run.rpe || null, note: run.note || '', sets, exNotes: run.exNotes, synced: null };
     sessions.push(rec);
     saveSessions();
     store.set('inprogress', null);
@@ -471,7 +523,7 @@
   function payload(s) {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const rows = s.sets.map((x) => ({
-      setId: s.id + '-' + x.step, exerciseId: x.exId, exercise: EX[x.exId] ? EX[x.exId].name : x.exId, round: x.round,
+      setId: s.id + '-' + x.step + (x.set > 1 ? '-' + x.set : ''), set: x.set || 1, exerciseId: x.exId, exercise: EX[x.exId] ? EX[x.exId].name : x.exId, round: x.round,
       reps: x.reps === '' ? null : x.reps, weightKg: x.weight === '' ? null : x.weight, exerciseNote: (s.exNotes || {})[x.exId] || ''
     }));
     Object.keys(s.exNotes || {}).forEach((id) => {
@@ -491,7 +543,7 @@
       s.sets.forEach((x) => { if (!by[x.exId]) { by[x.exId] = []; order.push(x.exId); } by[x.exId].push(x); });
       Object.keys(s.exNotes || {}).forEach((k) => { if (!by[k]) { by[k] = []; order.push(k); } });
       order.forEach((id) => {
-        const sets = by[id].map((y) => 'R' + y.round + ' ' + (y.weight ? y.weight + ' kg × ' : '') + (y.reps === '' || y.reps == null ? '–' : y.reps)).join(', ');
+        const sets = fmtSets(by[id], '; ');
         const n = s.exNotes && s.exNotes[id];
         lines.push('- ' + (EX[id] ? EX[id].name : id) + ': ' + (sets || 'no sets logged') + (n ? ' · note: ' + n : ''));
       });
@@ -567,15 +619,29 @@
     next: () => nextStep(false),
     prev: () => prevStep(),
     adj: (d) => {
-      const i = $('#' + d.f); if (!i) return;
+      const row = document.querySelector('#logbox .setrow[data-k="' + d.k + '"]'); if (!row) return;
+      const i = row.querySelector('.' + d.f); if (!i) return;
       const step = d.f === 'in-weight' ? (+i.value >= 10 ? 2 : 1) : 1;
       const base = i.value !== '' ? parseFloat(i.value) || 0 : +i.placeholder || 0;
-      const v = base + +d.d * step;
-      i.value = Math.max(0, Math.round(v * 2) / 2);
-      const box = $('#logbox'); if (box) box.dataset.touched = '1';
+      i.value = Math.max(0, Math.round((base + +d.d * step) * 2) / 2);
+      $('#logbox').dataset.touched = '1';
       saveLogInputs();
     },
-    same: (d) => { const i = $('#in-reps'); if (i) { i.value = d.v; saveLogInputs(); } },
+    'add-set': () => {
+      const rows = readRows();
+      const last = rows[rows.length - 1] || { reps: '', weight: '' };
+      rows.push({ reps: last.reps, weight: last.weight });
+      $('#logbox').dataset.touched = '1';
+      redrawLog(rows); saveLogInputs();
+    },
+    'del-set': (d) => { const rows = readRows(); rows.splice(+d.k, 1); redrawLog(rows); saveLogInputs(); },
+    same: () => {
+      const box = $('#logbox'); if (!box) return;
+      const ws = run.steps[+box.dataset.idx];
+      const pf = prefill(ws.exId, ws.round);
+      box.dataset.touched = '1';
+      redrawLog(pf.prev.map((e) => ({ reps: e.reps, weight: e.weight }))); saveLogInputs();
+    },
     quit: () => {
       if (!confirm('End this workout now? You can save what you have done so far.')) return;
       finishRun();
@@ -606,7 +672,7 @@
     const k = e.target.dataset.in;
     if (k) { settings[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value.trim(); saveSettings(); return; }
     if (e.target.id === 'in-note2' && run) { const v = e.target.value.trim(); if (v) run.exNotes[e.target.dataset.ex] = v; else delete run.exNotes[e.target.dataset.ex]; persistRun(); }
-    else if (run && (e.target.id === 'in-reps' || e.target.id === 'in-weight' || e.target.id === 'in-note')) { if (e.target.id !== 'in-note') { const box = $('#logbox'); if (box) box.dataset.touched = '1'; } saveLogInputs(); }
+    else if (run && (e.target.classList.contains('in-reps') || e.target.classList.contains('in-weight') || e.target.id === 'in-note')) { if (e.target.id !== 'in-note') { const box = $('#logbox'); if (box) box.dataset.touched = '1'; } saveLogInputs(); }
     if (e.target.id === 'in-snote' && run) run.note = e.target.value;
   });
   document.addEventListener('change', (e) => { const k = e.target.dataset.in; if (k && e.target.type === 'checkbox') { settings[k] = e.target.checked; saveSettings(); } });

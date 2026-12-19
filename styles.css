@@ -152,6 +152,16 @@ body[data-view="finish"] .sticky { bottom: 12px; }
 .loghead b { display: block; }
 .loghead small { color: var(--accent); font-size: 13px; }
 .steppers { display: flex; gap: 10px; margin: 10px 0 4px; }
+.sethead, .setrow { display: grid; grid-template-columns: 22px 1fr 1fr 28px; gap: 6px; align-items: center; }
+.sethead.noweight, .setrow.noweight { grid-template-columns: 22px 1fr 28px; }
+.sethead { font-size: 12px; font-weight: 600; color: var(--ink2); margin: 10px 0 2px; }
+.setrow { margin: 6px 0; }
+.setrow .stp > div { margin-top: 0; gap: 3px; }
+.setrow .stp input { font-size: 20px; padding: 7px 2px; }
+.setrow .stp button { width: 36px; height: 44px; font-size: 20px; }
+.setno { font-weight: 700; color: var(--ink2); text-align: center; font-size: 14px; }
+.setdel { width: 28px; height: 28px; border-radius: 50%; color: var(--ink2); font-size: 14px; }
+.setacts { display: flex; gap: 14px; flex-wrap: wrap; }
 .stp { flex: 1; }
 .stp label { font-size: 12px; font-weight: 600; color: var(--ink2); }
 .stp > div { display: flex; align-items: center; gap: 4px; margin-top: 4px; }

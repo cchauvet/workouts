@@ -5,7 +5,7 @@
  */
 const SETS = 'Sets';
 const SESSIONS = 'Sessions';
-const SET_HEADERS = ['Date', 'Time', 'Workout', 'Location', 'Exercise', 'Round', 'Reps', 'Weight (kg)', 'Exercise note', 'Session ID', 'Set ID', 'Exercise ID'];
+const SET_HEADERS = ['Date', 'Time', 'Workout', 'Location', 'Exercise', 'Round', 'Reps', 'Weight (kg)', 'Exercise note', 'Session ID', 'Set ID', 'Exercise ID', 'Set'];
 const SESSION_HEADERS = ['Date', 'Time', 'Workout', 'Location', 'Cardio machine', 'Planned (min)', 'Done (min)', 'Effort (1-10)', 'Rounds logged', 'Workout note', 'Session ID', 'Synced at'];
 
 /** Run once from the editor: creates the tabs and a sync key. */
@@ -56,7 +56,7 @@ function doPost(e) {
     const seenSet = columnValues_(setSheet, SET_HEADERS.indexOf('Set ID') + 1);
     const rows = (s.rows || []).filter(function (r) { return !seenSet[r.setId]; }).map(function (r) {
       return [day, time, clean_(s.workout), clean_(s.location), clean_(r.exercise), r.round == null ? '' : r.round,
-        r.reps == null ? '' : r.reps, r.weightKg == null ? '' : r.weightKg, clean_(r.exerciseNote), s.id, r.setId, r.exerciseId];
+        r.reps == null ? '' : r.reps, r.weightKg == null ? '' : r.weightKg, clean_(r.exerciseNote), s.id, r.setId, r.exerciseId, r.set || ''];
     });
     if (rows.length) setSheet.getRange(setSheet.getLastRow() + 1, 1, rows.length, SET_HEADERS.length).setValues(rows);
     if (!seenSession[s.id]) {
