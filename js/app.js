@@ -216,13 +216,18 @@
     const pend = sessions.filter((s) => !s.synced).length;
     let h = '<header class="hero"><h1>History</h1></header>';
     if (sessions.length) {
-      const syncLine = !settings.syncUrl ? 'Google Sheet sync is not set up yet.' : pend ? pend + ' workout' + (pend > 1 ? 's' : '') + ' waiting to sync.' : 'Everything is synced to your Google Sheet.';
-      h += `<div class="syncbox"><span>${syncLine}</span>${settings.syncUrl && pend ? '<button class="ghost" data-act="sync">Sync now</button>' : !settings.syncUrl ? '<button class="ghost" data-act="tab" data-tab="settings">Set up</button>' : ''}</div>`;
+      if (settings.syncUrl) {
+        const syncLine = pend ? pend + ' workout' + (pend > 1 ? 's' : '') + ' waiting to sync.' : 'Everything is synced to your Google Sheet.';
+        h += `<div class="syncbox"><span>${syncLine}</span>${pend ? '<button class="ghost" data-act="sync">Sync now</button>' : ''}</div>`;
+      } else {
+        const uns = sessions.filter((s) => !s.shared && !s.synced).length;
+        h += `<div class="syncbox"><span>${uns ? uns + ' workout' + (uns > 1 ? 's' : '') + ' not sent to Claude yet.' : 'All workouts sent to Claude.'}</span>${uns ? '<button class="ghost" data-act="share-all">Share</button>' : ''}</div>`;
+      }
     }
     if (!sessions.length) return h + '<p class="empty">No workouts yet. Your finished sessions appear here.</p>';
     h += '<div class="list">' + sessions.slice().reverse().map((s) => `<button class="hrow" data-act="session" data-id="${s.id}">
       <div><b>${esc(s.name)}</b><small>${dateStr(s.startedAt)} · ${timeStr(s.startedAt)} · ${s.minutes} min${s.rpe ? ' · effort ' + s.rpe + '/10' : ''}</small></div>
-      <span class="badge ${s.synced ? 'ok' : ''}">${s.synced ? 'Synced' : 'Not synced'}</span></button>`).join('') + '</div>';
+      <span class="badge ${s.synced || s.shared ? 'ok' : ''}">${s.synced ? 'Synced' : s.shared ? 'Shared' : 'Not sent'}</span></button>`).join('') + '</div>';
     return h;
   };
 
@@ -236,7 +241,8 @@
     s.sets.forEach((x) => { (by[x.exId] = by[x.exId] || []).push(x); });
     Object.keys(s.exNotes || {}).forEach((k) => { by[k] = by[k] || []; });
     h += '<div class="list">' + Object.keys(by).map((id) => `<div class="hrow static">${thumb(id, EX[id].frames.length > 1 ? 1 : 0)}<div><b>${esc(EX[id].name)}</b><small>${by[id].map((y) => 'R' + y.round + ': ' + (y.weight ? y.weight + ' kg × ' : '') + (y.reps || '–')).join(' · ') || 'No sets logged'}</small>${s.exNotes && s.exNotes[id] ? `<small class="last">${esc(s.exNotes[id])}</small>` : ''}</div></div>`).join('') + '</div>';
-    h += `<div class="actions"><span class="badge ${s.synced ? 'ok' : ''}">${s.synced ? 'Synced ' + dateStr(s.synced) : 'Not synced yet'}</span><button class="ghost danger" data-act="del-session" data-id="${s.id}">Delete from phone</button></div>`;
+    h += `<button class="primary big share" data-act="share" data-id="${s.id}">${s.shared ? 'Share again with Claude' : 'Share with Claude'}</button><p class="sub center">Send it to your chat with Claude, and Claude adds it to your Workout log sheet.</p>`;
+    h += `<div class="actions"><span class="badge ${s.synced || s.shared ? 'ok' : ''}">${s.synced ? 'Synced ' + dateStr(s.synced) : s.shared ? 'Shared ' + dateStr(s.shared) : 'Not sent yet'}</span><button class="ghost danger" data-act="del-session" data-id="${s.id}">Delete from phone</button></div>`;
     return h;
   };
 
@@ -244,8 +250,8 @@
   VIEWS.settings = function () {
     const sw = 'serviceWorker' in navigator && navigator.serviceWorker.controller;
     let h = '<header class="hero"><h1>Settings</h1></header>';
-    h += `<section class="panel"><h3>Google Sheet sync</h3>
-      <p class="sub">Paste the web app address and key from your sheet's Apps Script. Workouts are saved on this phone first and sent when you're online.</p>
+    h += `<section class="panel"><h3>Automatic Google Sheet sync (optional)</h3>
+      <p class="sub">Without this, use Share after a workout and Claude adds it to your sheet. To sync by itself, paste the web app address and key from your sheet's Apps Script.</p>
       <div class="field"><label for="s-url">Web app address</label><input id="s-url" data-in="syncUrl" type="url" inputmode="url" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(settings.syncUrl)}"></div>
       <div class="field"><label for="s-key">Sync key</label><input id="s-key" data-in="syncKey" type="text" autocomplete="off" placeholder="The key shown in your sheet" value="${esc(settings.syncKey)}"></div>
       <div class="row2"><button class="ghost" data-act="test-sync">Test connection</button><button class="ghost" data-act="sync">Sync now</button></div>
@@ -456,7 +462,7 @@
     store.set('inprogress', null);
     run = null;
     st.tab = 'history';
-    go('history');
+    go('session', { sessionId: rec.id });
     toast('Saved on this phone');
     syncAll(true);
   }
@@ -472,6 +478,37 @@
       if (!s.sets.some((x) => x.exId === id)) rows.push({ setId: s.id + '-note-' + id, exerciseId: id, exercise: EX[id] ? EX[id].name : id, round: null, reps: null, weightKg: null, exerciseNote: s.exNotes[id] });
     });
     return { id: s.id, startedAt: s.startedAt, finishedAt: s.finishedAt, timeZone: tz, workout: s.name, workoutId: s.tplId, plannedMin: s.minutes, activeMin: Math.round((s.activeSecs || 0) / 6) / 10, location: s.equip === 'gym' ? 'Gym' : 'No equipment', cardio: s.cardio || '', rpe: s.rpe, note: s.note, rows };
+  }
+  function shareText(list) {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return list.map((s) => {
+      const d = new Date(s.startedAt);
+      const when = d.toLocaleString('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const lines = ['WORKOUT LOG', s.name + ' · ' + (s.equip === 'gym' ? 'Gym' + (s.cardio ? ' (' + s.cardio + ')' : '') : 'No equipment') + ' · ' + s.minutes + ' min plan, ' + Math.round((s.activeSecs || 0) / 60) + ' min done' + (s.rpe ? ' · effort ' + s.rpe + '/10' : ''),
+        'When: ' + when + ' (' + tz + ')'];
+      if (s.note) lines.push('Note: ' + s.note);
+      const by = {}; const order = [];
+      s.sets.forEach((x) => { if (!by[x.exId]) { by[x.exId] = []; order.push(x.exId); } by[x.exId].push(x); });
+      Object.keys(s.exNotes || {}).forEach((k) => { if (!by[k]) { by[k] = []; order.push(k); } });
+      order.forEach((id) => {
+        const sets = by[id].map((y) => 'R' + y.round + ' ' + (y.weight ? y.weight + ' kg × ' : '') + (y.reps === '' || y.reps == null ? '–' : y.reps)).join(', ');
+        const n = s.exNotes && s.exNotes[id];
+        lines.push('- ' + (EX[id] ? EX[id].name : id) + ': ' + (sets || 'no sets logged') + (n ? ' · note: ' + n : ''));
+      });
+      lines.push('ID: ' + s.id);
+      return lines.join('\n');
+    }).join('\n\n');
+  }
+  async function shareSessions(list) {
+    if (!list.length) return toast('Nothing to share');
+    const text = shareText(list);
+    const mark = () => { const t = new Date().toISOString(); list.forEach((s) => (s.shared = t)); saveSessions(); render(); };
+    if (navigator.share) {
+      try { await navigator.share({ title: 'Workout log', text }); mark(); return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    try { await navigator.clipboard.writeText(text); mark(); toast('Copied. Paste it into your chat with Claude.', 3500); }
+    catch (e) { prompt('Copy this and send it to Claude:', text); mark(); }
   }
   let syncing = false;
   async function syncAll(quiet) {
@@ -551,6 +588,8 @@
     lib: (d) => { st.libFilter = d.v; render(); },
     sync: () => syncAll(false),
     'test-sync': () => testSync(),
+    share: (d) => shareSessions(sessions.filter((s) => s.id === d.id)),
+    'share-all': () => shareSessions(sessions.filter((s) => !s.shared && !s.synced)),
     export: () => {
       const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), sessions }, null, 1)], { type: 'application/json' });
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'workouts-backup-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
@@ -583,7 +622,7 @@
   history.pushState(null, '');
 
   // ---------- start ----------
-  WK.app = { render, go, st, settings, get sessions() { return sessions; }, get run() { return run; }, syncAll, payload, nextStep };
+  WK.app = { render, go, st, settings, shareText, get sessions() { return sessions; }, get run() { return run; }, syncAll, payload, nextStep };
   render();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
   syncAll(true);

@@ -172,3 +172,6 @@ body[data-view="finish"] .sticky { bottom: 12px; }
 
 #toast { position: fixed; left: 50%; bottom: calc(90px + var(--safe-b)); transform: translateX(-50%) translateY(20px); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 12px; font-size: 14px; opacity: 0; pointer-events: none; transition: .2s; z-index: 10; max-width: 90vw; }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+.primary.share { margin-top: 16px; }
+.sub.center { text-align: center; }
