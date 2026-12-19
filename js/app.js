@@ -1,0 +1,590 @@
+/* Workout app: UI, timer, logging, local storage and Google Sheet sync. */
+(function () {
+  const WK = window.WK;
+  const $ = (s, r) => (r || document).querySelector(s);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const fmt = (s) => { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const EX = WK.EX;
+
+  // ---------- storage ----------
+  const store = {
+    get(k, d) { try { const v = JSON.parse(localStorage.getItem('wk.' + k)); return v == null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('wk.' + k, JSON.stringify(v)); } catch (e) { toast('Could not save on this phone: storage is full'); } }
+  };
+  const DEFAULTS = { where: 'gym', minutes: 30, cardio: 'rower', sound: true, vibrate: true, wake: true, syncUrl: '', syncKey: '' };
+  const settings = Object.assign({}, DEFAULTS, store.get('settings', {}));
+  const saveSettings = () => store.set('settings', settings);
+  let sessions = store.get('sessions', []);
+  const saveSessions = () => store.set('sessions', sessions);
+
+  // ---------- state ----------
+  const st = { view: 'home', tab: 'home', tpl: null, swaps: {}, exId: null, sessionId: null, libFilter: 'all', from: null };
+  let run = null; // live workout
+  let stopAnim = null;
+  let installEvt = null;
+
+  // ---------- helpers ----------
+  const thumbCache = {};
+  function thumb(id, frame) {
+    const k = id + ':' + (frame || 0);
+    if (!thumbCache[k]) { const e = EX[id]; thumbCache[k] = WK.fig.wrap(WK.fig.frameSvg(e.frames[frame || 0] || e.frames[0], e), 'fig thumb'); }
+    return thumbCache[k];
+  }
+  function toast(msg, ms) {
+    const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), ms || 2600);
+  }
+  const tplById = (id) => WK.TEMPLATES.find((t) => t.id === id);
+  const dateStr = (iso) => new Date(iso).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  const timeStr = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+
+  // History lookups for an exercise
+  function lastSets(exId, excludeId) {
+    for (let i = sessions.length - 1; i >= 0; i--) {
+      const s = sessions[i];
+      if (s.id === excludeId) continue;
+      const sets = s.sets.filter((x) => x.exId === exId && (x.reps || x.weight));
+      if (sets.length) return { session: s, sets };
+    }
+    return null;
+  }
+  function lastSummary(exId) {
+    const l = lastSets(exId);
+    if (!l) return '';
+    const parts = l.sets.map((x) => (x.weight ? x.weight + ' kg × ' : '') + (x.reps || '–'));
+    return 'Last time: ' + parts.join(', ');
+  }
+  function hint(exId) {
+    const e = EX[exId]; const l = lastSets(exId);
+    if (!e || !l || !e.weight) return '';
+    const w = l.sets.map((x) => +x.weight || 0), r = l.sets.map((x) => +x.reps || 0).filter(Boolean);
+    if (!r.length) return '';
+    const maxW = Math.max.apply(null, w), avgR = r.reduce((a, b) => a + b, 0) / r.length;
+    if (maxW && avgR >= 14) return 'You averaged ' + Math.round(avgR) + ' reps last time. Try ' + (maxW + 2) + ' kg.';
+    if (maxW && avgR <= 7) return 'Reps were low last time. ' + Math.max(1, maxW - 2) + ' kg may suit 45 seconds better.';
+    return '';
+  }
+
+  // ---------- sound, vibration, wake lock ----------
+  let actx = null;
+  function initAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch (e) {} }
+  function beep(freq, dur, vol) {
+    if (!settings.sound || !actx) return;
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = freq || 880; o.type = 'sine';
+    g.gain.setValueAtTime(vol || 0.25, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + (dur || 0.15));
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + (dur || 0.15) + 0.02);
+  }
+  const buzz = (p) => { if (settings.vibrate && navigator.vibrate) navigator.vibrate(p); };
+  let wakeLock = null;
+  async function keepAwake(on) {
+    try {
+      if (on && settings.wake && 'wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => (wakeLock = null)); }
+      if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && run && run.running) keepAwake(true); });
+
+  // ---------- rendering ----------
+  function render() {
+    if (stopAnim) { stopAnim(); stopAnim = null; }
+    const v = st.view;
+    document.body.dataset.view = v;
+    const main = $('#view');
+    main.innerHTML = VIEWS[v]();
+    main.scrollTop = 0; window.scrollTo(0, 0);
+    document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === st.tab));
+    if (AFTER[v]) AFTER[v]();
+  }
+  function go(view, extra) { Object.assign(st, extra || {}); st.view = view; render(); }
+
+  const VIEWS = {};
+  const AFTER = {};
+
+  VIEWS.home = function () {
+    const where = settings.where, m = settings.minutes;
+    const list = WK.TEMPLATES.filter((t) => where === 'all' || t.equip === where);
+    const resume = store.get('inprogress', null);
+    let h = '<header class="hero"><h1>Workouts</h1><p class="sub">Pick where you are and how long you have.</p></header>';
+    if (resume && !run) h += `<button class="banner" data-act="resume">Resume ${esc(resume.name)} <span>${fmt(WK.totalSecs(resume.steps.slice(resume.idx)))} left</span></button>`;
+    if (installEvt) h += '<button class="banner install" data-act="install">Install the app on this phone</button>';
+    h += '<div class="seg">' + [['gym', 'Gym'], ['none', 'No equipment'], ['all', 'All']].map(([k, l]) => `<button data-act="where" data-v="${k}" class="${where === k ? 'on' : ''}">${l}</button>`).join('') + '</div>';
+    h += '<div class="chips">' + WK.DURATIONS.map((d) => `<button data-act="minutes" data-v="${d}" class="${m === d ? 'on' : ''}">${d} min</button>`).join('') + '</div>';
+    h += '<div class="cards">' + list.map((t) => {
+      const ids = t.main.slice(0, m <= 10 || m === 20 ? 4 : 5);
+      return `<button class="card" data-act="open" data-id="${t.id}">
+        <div class="card-top"><span class="tag ${t.equip}">${t.equip === 'gym' ? 'Gym' : 'No equipment'}</span><span class="tag">${t.focus}</span><span class="mins">${m} min</span></div>
+        <h2>${esc(t.name)}</h2><p>${esc(t.desc)}</p>
+        <div class="strip">${ids.map((id) => `<div class="mini">${thumb(id, EX[id].frames.length > 1 ? 1 : 0)}</div>`).join('')}</div>
+      </button>`;
+    }).join('') + '</div>';
+    return h;
+  };
+
+  VIEWS.preview = function () {
+    const t = st.tpl, m = settings.minutes;
+    const steps = WK.build(t, m, { cardio: settings.cardio, swaps: st.swaps });
+    const phases = [];
+    steps.forEach((s, i) => {
+      if (s.kind === 'rest' && s.phase !== 'Finisher') return;
+      let p = phases[phases.length - 1];
+      if (!p || p.name !== s.phase) { p = { name: s.phase, items: [], secs: 0 }; phases.push(p); }
+      p.secs += s.secs;
+      if (s.phase === 'Circuit' && s.round > 1) return;
+      if (s.phase === 'Finisher' && (s.round > 1 || s.kind === 'rest')) { if (s.round === 1 && s.kind !== 'rest') p.items.push(s); return; }
+      p.items.push(s);
+    });
+    const circ = steps.find((s) => s.phase === 'Circuit');
+    let h = `<div class="bar"><button class="icon" data-act="back" aria-label="Back">‹</button><span>${t.equip === 'gym' ? 'Gym' : 'No equipment'} · ${t.focus}</span></div>`;
+    h += `<h1 class="ptitle">${esc(t.name)}</h1><p class="sub">${esc(t.desc)}</p>`;
+    h += '<div class="chips">' + WK.DURATIONS.map((d) => `<button data-act="minutes" data-v="${d}" class="${m === d ? 'on' : ''}">${d} min</button>`).join('') + '</div>';
+    if (t.equip === 'gym') {
+      h += '<div class="field"><label>Cardio machine</label><div class="seg small">' + [['rower', 'Rower'], ['bike', 'Bike'], ['treadmill', 'Treadmill']].map(([k, l]) => `<button data-act="cardio" data-v="${k}" class="${settings.cardio === k ? 'on' : ''}">${l}</button>`).join('') + '</div></div>';
+    }
+    phases.forEach((p) => {
+      let sub = fmt(p.secs).replace(/:00$/, ' min');
+      if (p.name === 'Circuit') sub = `${circ.rounds} rounds · ${WK.WORK} s on, ${WK.REST} s rest`;
+      if (p.name === 'Finisher') sub = `${p.secs / 60} × 30 s hard, 30 s easy`;
+      h += `<section class="phase"><h3>${p.name}<span>${sub}</span></h3>`;
+      p.items.forEach((s) => {
+        const e = EX[s.exId];
+        const orig = Object.keys(st.swaps).find((k) => st.swaps[k] === s.exId) || s.exId;
+        const canSwap = p.name === 'Circuit' && WK.ALTS[orig];
+        const last = p.name === 'Circuit' ? lastSummary(s.exId) : '';
+        h += `<div class="row"><button class="row-main" data-act="ex" data-id="${s.exId}">${thumb(s.exId, e.frames.length > 1 ? 1 : 0)}
+          <div><b>${esc(e.name)}</b><small>${p.name === 'Circuit' ? esc(e.muscles) : (p.name === 'Finisher' ? 'Intervals' : fmt(s.secs))}${e.perSide ? ' · each side' : ''}</small>${last ? `<small class="last">${esc(last)}</small>` : ''}</div></button>
+          ${canSwap ? `<button class="ghost" data-act="swap" data-id="${orig}">Swap</button>` : ''}</div>`;
+      });
+      h += '</section>';
+    });
+    h += `<div class="sticky"><button class="primary big" data-act="start">Start · ${fmt(WK.totalSecs(steps))}</button></div>`;
+    return h;
+  };
+
+  VIEWS.swap = function () {
+    const orig = st.swapFor;
+    const opts = [orig].concat(WK.ALTS[orig] || []).filter((id) => {
+      const e = EX[id]; return st.tpl.equip === 'gym' || e.equip === 'none';
+    });
+    const cur = st.swaps[orig] || orig;
+    let h = `<div class="bar"><button class="icon" data-act="back-preview" aria-label="Back">‹</button><span>Swap exercise</span></div><div class="list">`;
+    opts.forEach((id) => {
+      const e = EX[id];
+      h += `<button class="row-main pick ${id === cur ? 'on' : ''}" data-act="pick-swap" data-id="${id}">${thumb(id, e.frames.length > 1 ? 1 : 0)}<div><b>${esc(e.name)}</b><small>${esc(e.muscles)}${e.equip === 'bench' ? ' · needs a bench' : ''}</small></div></button>`;
+    });
+    return h + '</div>';
+  };
+
+  // Exercise detail
+  VIEWS.exercise = function () {
+    const e = EX[st.exId];
+    const labels = e.frames.length === 1 ? ['Hold this position'] : e.frames.length === 2 ? ['Start', 'Finish'] : e.frames.map((_, i) => 'Step ' + (i + 1));
+    let h = `<div class="bar"><button class="icon" data-act="back" aria-label="Back">‹</button><span>${esc(e.muscles)}</span></div>`;
+    h += `<h1 class="ptitle">${esc(e.name)}</h1>`;
+    h += `<div class="stage">${WK.fig.wrap('', 'fig anim')}</div>`;
+    if (e.frames.length > 1) h += '<div class="frames">' + e.frames.map((f, i) => `<figure><div class="fbox">${thumb(e.id, i)}</div><figcaption><b>${i + 1}</b> ${labels[i]}</figcaption></figure>`).join('') + '</div>';
+    h += '<ol class="cues">' + e.cues.map((c) => `<li>${esc(c)}</li>`).join('') + '</ol>';
+    if (e.perSide) h += '<p class="note">Work both sides equally.</p>';
+    const hist = [];
+    for (let i = sessions.length - 1; i >= 0 && hist.length < 6; i--) {
+      const sets = sessions[i].sets.filter((x) => x.exId === e.id && (x.reps || x.weight));
+      const n = sessions[i].exNotes && sessions[i].exNotes[e.id];
+      if (sets.length || n) hist.push({ s: sessions[i], sets, n });
+    }
+    if (hist.length) {
+      h += '<h3 class="sect">Your history</h3><div class="hist">' + hist.map((x) => `<div><b>${dateStr(x.s.startedAt)}</b> ${x.sets.map((y) => (y.weight ? y.weight + ' kg × ' : '') + (y.reps || '–')).join(', ')}${x.n ? `<small>${esc(x.n)}</small>` : ''}</div>`).join('') + '</div>';
+    }
+    return h;
+  };
+  AFTER.exercise = function () { stopAnim = WK.fig.animate($('.stage svg'), EX[st.exId]); };
+
+  // Library
+  VIEWS.library = function () {
+    const f = st.libFilter;
+    const groups = [['all', 'All'], ['db', 'Dumbbell'], ['none', 'Bodyweight'], ['cardio', 'Cardio'], ['stretch', 'Stretches']];
+    const match = (e) => f === 'all' || (f === 'db' && (e.equip === 'db' || e.equip === 'bench')) || (f === 'none' && e.equip === 'none' && e.kind !== 'stretch' && e.kind !== 'cardio') || (f === 'cardio' && e.kind === 'cardio') || (f === 'stretch' && e.kind === 'stretch');
+    let h = '<header class="hero"><h1>Exercises</h1><p class="sub">Tap any exercise to see it move.</p></header>';
+    h += '<div class="chips scroll">' + groups.map(([k, l]) => `<button data-act="lib" data-v="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('') + '</div>';
+    h += '<div class="grid">' + WK.EX_LIST.filter(match).map((e) => `<button class="tile" data-act="ex" data-id="${e.id}">${thumb(e.id, e.frames.length > 1 ? 1 : 0)}<span>${esc(e.name)}</span></button>`).join('') + '</div>';
+    return h;
+  };
+
+  // History
+  VIEWS.history = function () {
+    const pend = sessions.filter((s) => !s.synced).length;
+    let h = '<header class="hero"><h1>History</h1></header>';
+    if (sessions.length) {
+      const syncLine = !settings.syncUrl ? 'Google Sheet sync is not set up yet.' : pend ? pend + ' workout' + (pend > 1 ? 's' : '') + ' waiting to sync.' : 'Everything is synced to your Google Sheet.';
+      h += `<div class="syncbox"><span>${syncLine}</span>${settings.syncUrl && pend ? '<button class="ghost" data-act="sync">Sync now</button>' : !settings.syncUrl ? '<button class="ghost" data-act="tab" data-tab="settings">Set up</button>' : ''}</div>`;
+    }
+    if (!sessions.length) return h + '<p class="empty">No workouts yet. Your finished sessions appear here.</p>';
+    h += '<div class="list">' + sessions.slice().reverse().map((s) => `<button class="hrow" data-act="session" data-id="${s.id}">
+      <div><b>${esc(s.name)}</b><small>${dateStr(s.startedAt)} · ${timeStr(s.startedAt)} · ${s.minutes} min${s.rpe ? ' · effort ' + s.rpe + '/10' : ''}</small></div>
+      <span class="badge ${s.synced ? 'ok' : ''}">${s.synced ? 'Synced' : 'Not synced'}</span></button>`).join('') + '</div>';
+    return h;
+  };
+
+  VIEWS.session = function () {
+    const s = sessions.find((x) => x.id === st.sessionId);
+    if (!s) return '<p class="empty">Not found</p>';
+    let h = `<div class="bar"><button class="icon" data-act="tab" data-tab="history" aria-label="Back">‹</button><span>${dateStr(s.startedAt)}</span></div>`;
+    h += `<h1 class="ptitle">${esc(s.name)}</h1><p class="sub">${s.minutes} min plan · ${Math.round((s.activeSecs || 0) / 60)} min done${s.rpe ? ' · effort ' + s.rpe + '/10' : ''}</p>`;
+    if (s.note) h += `<p class="note">${esc(s.note)}</p>`;
+    const by = {};
+    s.sets.forEach((x) => { (by[x.exId] = by[x.exId] || []).push(x); });
+    Object.keys(s.exNotes || {}).forEach((k) => { by[k] = by[k] || []; });
+    h += '<div class="list">' + Object.keys(by).map((id) => `<div class="hrow static">${thumb(id, EX[id].frames.length > 1 ? 1 : 0)}<div><b>${esc(EX[id].name)}</b><small>${by[id].map((y) => 'R' + y.round + ': ' + (y.weight ? y.weight + ' kg × ' : '') + (y.reps || '–')).join(' · ') || 'No sets logged'}</small>${s.exNotes && s.exNotes[id] ? `<small class="last">${esc(s.exNotes[id])}</small>` : ''}</div></div>`).join('') + '</div>';
+    h += `<div class="actions"><span class="badge ${s.synced ? 'ok' : ''}">${s.synced ? 'Synced ' + dateStr(s.synced) : 'Not synced yet'}</span><button class="ghost danger" data-act="del-session" data-id="${s.id}">Delete from phone</button></div>`;
+    return h;
+  };
+
+  // Settings
+  VIEWS.settings = function () {
+    const sw = 'serviceWorker' in navigator && navigator.serviceWorker.controller;
+    let h = '<header class="hero"><h1>Settings</h1></header>';
+    h += `<section class="panel"><h3>Google Sheet sync</h3>
+      <p class="sub">Paste the web app address and key from your sheet's Apps Script. Workouts are saved on this phone first and sent when you're online.</p>
+      <div class="field"><label for="s-url">Web app address</label><input id="s-url" data-in="syncUrl" type="url" inputmode="url" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(settings.syncUrl)}"></div>
+      <div class="field"><label for="s-key">Sync key</label><input id="s-key" data-in="syncKey" type="text" autocomplete="off" placeholder="The key shown in your sheet" value="${esc(settings.syncKey)}"></div>
+      <div class="row2"><button class="ghost" data-act="test-sync">Test connection</button><button class="ghost" data-act="sync">Sync now</button></div>
+      <p class="sub" id="sync-status">${esc(st.syncMsg || '')}</p></section>`;
+    h += '<section class="panel"><h3>During workouts</h3>' +
+      [['sound', 'Beeps'], ['vibrate', 'Vibration'], ['wake', 'Keep screen on']].map(([k, l]) => `<label class="toggle"><span>${l}</span><input type="checkbox" data-in="${k}" ${settings[k] ? 'checked' : ''}></label>`).join('') + '</section>';
+    h += `<section class="panel"><h3>Data</h3><p class="sub">${sessions.length} workouts saved on this phone. ${sw ? 'The app is ready to work offline.' : 'Offline mode starts after the first full load.'}</p>
+      <div class="row2"><button class="ghost" data-act="export">Download a backup</button></div></section>`;
+    h += '<p class="tiny">Workout illustrations and plans are built into the app. Version ' + WK.VERSION + '</p>';
+    return h;
+  };
+
+  // ---------- player ----------
+  function startWorkout() {
+    initAudio();
+    const t = st.tpl, m = settings.minutes;
+    const steps = WK.build(t, m, { cardio: settings.cardio, swaps: st.swaps });
+    run = { id: uid(), tplId: t.id, name: t.name, minutes: m, equip: t.equip, cardio: t.equip === 'gym' ? settings.cardio : null, steps, idx: 0, remaining: steps[0].secs, running: true, startedAt: new Date().toISOString(), sets: {}, exNotes: {}, activeSecs: 0 };
+    run.endAt = Date.now() + run.remaining * 1000;
+    persistRun();
+    keepAwake(true);
+    beep(660, 0.25);
+    go('player');
+  }
+  function persistRun() { if (run) store.set('inprogress', Object.assign({}, run, { running: false, endAt: null })); }
+  function resumeWorkout() {
+    run = store.get('inprogress', null);
+    if (!run) return;
+    initAudio();
+    run.running = false;
+    go('player');
+  }
+
+  let ticker = null;
+  function tick() {
+    if (!run || !run.running) return;
+    const now = Date.now();
+    const rem = (run.endAt - now) / 1000;
+    const prevWhole = Math.ceil(run.remaining);
+    run.activeSecs += Math.max(0, run.remaining - Math.max(rem, 0));
+    run.remaining = rem;
+    const whole = Math.ceil(rem);
+    const step = run.steps[run.idx];
+    if (whole !== prevWhole && whole <= 3 && whole >= 1) beep(whole === 1 ? 990 : 880, 0.12, 0.2);
+    if (WK.SWITCH_HALF[step.exId] && step.kind === 'work' && prevWhole > step.secs / 2 && whole <= step.secs / 2) { beep(520, 0.3); buzz(200); toast('Switch sides', 2000); }
+    if (rem <= 0) { nextStep(true); return; }
+    updateTimer();
+  }
+  function updateTimer() {
+    const step = run.steps[run.idx];
+    const el = $('#t-time'); if (!el) return;
+    el.textContent = fmt(run.remaining);
+    $('#t-ring').style.setProperty('--p', Math.max(0, Math.min(1, 1 - run.remaining / step.secs)));
+    const total = WK.totalSecs(run.steps), done = WK.totalSecs(run.steps.slice(0, run.idx)) + (step.secs - run.remaining);
+    $('#t-all').style.width = (100 * done) / total + '%';
+    $('#t-left').textContent = fmt(total - done) + ' left';
+  }
+  function nextStep(auto) {
+    if (!run) return;
+    saveLogInputs();
+    if (run.idx >= run.steps.length - 1) { finishRun(); return; }
+    run.idx++;
+    const s = run.steps[run.idx];
+    run.remaining = s.secs;
+    run.endAt = Date.now() + s.secs * 1000;
+    if (auto) { if (s.kind === 'work') { beep(660, 0.3); buzz([120, 60, 120]); } else { beep(440, 0.25); buzz(150); } }
+    persistRun();
+    renderPlayer();
+  }
+  function prevStep() {
+    if (!run) return;
+    saveLogInputs();
+    const s = run.steps[run.idx];
+    if (s.secs - run.remaining > 3 || run.idx === 0) { run.remaining = s.secs; }
+    else { run.idx--; run.remaining = run.steps[run.idx].secs; }
+    run.endAt = Date.now() + run.remaining * 1000;
+    persistRun();
+    renderPlayer();
+  }
+  function togglePause() {
+    if (!run) return;
+    initAudio();
+    run.running = !run.running;
+    if (run.running) { run.endAt = Date.now() + run.remaining * 1000; keepAwake(true); }
+    persistRun();
+    const b = $('#t-play'); if (b) { b.textContent = run.running ? 'Pause' : 'Go'; b.classList.toggle('paused', !run.running); }
+    $('#view').classList.toggle('is-paused', !run.running);
+  }
+  function workIdxFor(idx) {
+    const s = run.steps[idx];
+    if (s.log) return idx;
+    if (s.kind === 'rest' && idx > 0 && run.steps[idx - 1].log) return idx - 1;
+    return null;
+  }
+  function prefill(exId, round) {
+    // this session's earlier round first, then history
+    const mine = Object.values(run.sets).filter((x) => x.exId === exId && x.round < round).sort((a, b) => b.round - a.round)[0];
+    const hist = lastSets(exId, run.id);
+    const h = hist && (hist.sets.find((x) => x.round === round) || hist.sets[hist.sets.length - 1]);
+    return { weight: mine ? mine.weight : h ? h.weight : '', repsHint: mine ? mine.reps : h ? h.reps : '' };
+  }
+  function sessionSummary(exId, round) {
+    const mine = Object.values(run.sets).filter((x) => x.exId === exId && x.round < round).sort((a, b) => a.round - b.round);
+    if (!mine.length) return '';
+    return 'Today: ' + mine.map((x) => (x.weight ? x.weight + ' kg × ' : '') + (x.reps || '–')).join(', ');
+  }
+  function saveLogInputs() {
+    const box = $('#logbox'); if (!box || !run) return;
+    const wi = +box.dataset.idx;
+    const s = run.steps[wi];
+    const reps = $('#in-reps') ? $('#in-reps').value.trim() : '';
+    const weight = $('#in-weight') ? $('#in-weight').value.trim() : '';
+    // a round counts as logged once reps are entered, or the weight was changed by hand
+    if (reps || (weight && box.dataset.touched)) run.sets[wi] = { exId: s.exId, round: s.round, reps: reps ? +reps : '', weight: weight ? +weight : '' };
+    else delete run.sets[wi];
+    const n = $('#in-note'); if (n) { const v = n.value.trim(); if (v) run.exNotes[s.exId] = v; else delete run.exNotes[s.exId]; }
+    persistRun();
+  }
+
+  VIEWS.player = function () {
+    const s = run.steps[run.idx];
+    const showId = s.kind === 'rest' && s.nextIdx != null && s.phase === 'Circuit' ? run.steps[s.nextIdx].exId : s.exId;
+    const e = EX[showId];
+    const isRest = s.kind === 'rest';
+    let title = e.name, label = s.phase;
+    if (s.round) label += ` · round ${s.round} of ${s.rounds}`;
+    let msg = '';
+    if (isRest && s.phase === 'Circuit') msg = s.nextIdx != null && run.steps[s.nextIdx].phase === 'Circuit' ? 'Rest · next up' : 'Rest · well done';
+    else if (isRest && s.phase === 'Finisher') msg = s.easy ? 'Easy' : 'Rest';
+    else if (s.phase === 'Finisher') msg = 'Hard';
+    if (isRest && s.phase === 'Circuit' && (s.nextIdx == null || run.steps[s.nextIdx].phase !== 'Circuit')) title = 'Circuit done';
+    const wi = workIdxFor(run.idx);
+    let log = '';
+    if (wi != null) {
+      const ws = run.steps[wi], we = EX[ws.exId];
+      const cur = run.sets[wi] || {};
+      const pf = prefill(ws.exId, ws.round);
+      const w = cur.weight !== undefined && cur.weight !== '' ? cur.weight : pf.weight;
+      const unitTime = we.unit === 'time';
+      log = `<div id="logbox" class="logbox" data-idx="${wi}"${run.sets[wi] ? ' data-touched="1"' : ''}>
+        <div class="loghead"><b>${isRest ? 'Log ' + esc(we.name) : 'Log this round'}</b><small>${esc(sessionSummary(ws.exId, ws.round) || lastSummary(ws.exId) || 'First time: log what you did')}</small></div>
+        <div class="steppers">
+          ${unitTime ? '' : `<div class="stp"><label for="in-reps">Reps${we.perSide ? (WK.SWITCH_HALF[ws.exId] ? ' (per side)' : ' (total)') : ''}</label><div><button data-act="adj" data-f="in-reps" data-d="-1" aria-label="Fewer reps">−</button><input id="in-reps" type="number" inputmode="numeric" min="0" max="200" placeholder="${esc(pf.repsHint || '0')}" value="${esc(cur.reps == null ? '' : cur.reps)}"><button data-act="adj" data-f="in-reps" data-d="1" aria-label="More reps">+</button></div></div>`}
+          ${we.weight ? `<div class="stp"><label for="in-weight">Weight (kg)</label><div><button data-act="adj" data-f="in-weight" data-d="-1" aria-label="Less weight">−</button><input id="in-weight" type="number" inputmode="decimal" step="0.5" min="0" max="300" placeholder="0" value="${esc(w)}"><button data-act="adj" data-f="in-weight" data-d="1" aria-label="More weight">+</button></div></div>` : ''}
+        </div>
+        ${!unitTime && pf.repsHint ? `<button class="link" data-act="same" data-v="${esc(pf.repsHint)}">Same reps as before (${esc(pf.repsHint)})</button>` : ''}
+        ${hint(ws.exId) && ws.round === 1 ? `<p class="hint">${esc(hint(ws.exId))}</p>` : ''}
+        <label class="notelab" for="in-note">Note for ${esc(we.name)}</label>
+        <textarea id="in-note" rows="2" placeholder="How it felt, form, machine settings…">${esc(run.exNotes[ws.exId] || '')}</textarea>
+      </div>`;
+    } else if (s.kind === 'work') {
+      log = `<div id="notebox" class="logbox"><label class="notelab" for="in-note2">Note for ${esc(e.name)}</label><textarea id="in-note2" data-ex="${s.exId}" rows="2" placeholder="Machine level, speed, how it felt…">${esc(run.exNotes[s.exId] || '')}</textarea></div>`;
+    }
+    const nxt = run.steps.slice(run.idx + 1).find((x) => x.kind === 'work');
+    return `<div class="pbar"><button class="icon" data-act="quit" aria-label="End workout">✕</button><span>${esc(label)}</span><span id="t-left"></span></div>
+      <div class="allbar"><i id="t-all"></i></div>
+      <div class="pstage ${isRest ? 'rest' : ''}">${WK.fig.wrap('', 'fig anim')}${msg ? `<span class="pill">${msg}</span>` : ''}</div>
+      <div class="pmain">
+        <h1 class="pname">${esc(title)}</h1>
+        ${s.note ? `<p class="pcue">${esc(s.note)}</p>` : ''}
+        <details class="cuebox"><summary>${esc(e.cues[0])}</summary><ol>${e.cues.slice(1).map((c) => `<li>${esc(c)}</li>`).join('')}</ol></details>
+        <div class="timer"><div id="t-ring" class="ring ${isRest ? 'rest' : ''}"><span id="t-time">${fmt(run.remaining)}</span></div>
+          <div class="ctrl"><button data-act="prev" aria-label="Previous">⏮</button><button id="t-play" class="primary ${run.running ? '' : 'paused'}" data-act="pause">${run.running ? 'Pause' : 'Go'}</button><button data-act="next" aria-label="Next">⏭</button></div>
+        </div>
+        ${log}
+        ${nxt && !isRest ? `<p class="nextup">Next: ${esc(EX[nxt.exId].name)}${nxt.phase !== s.phase ? ' (' + nxt.phase.toLowerCase() + ')' : ''}</p>` : ''}
+      </div>`;
+  };
+  function renderPlayer() {
+    if (stopAnim) { stopAnim(); stopAnim = null; }
+    $('#view').innerHTML = VIEWS.player();
+    $('#view').classList.toggle('is-paused', !run.running);
+    AFTER.player();
+  }
+  AFTER.player = function () {
+    const s = run.steps[run.idx];
+    const showId = s.kind === 'rest' && s.nextIdx != null && s.phase === 'Circuit' ? run.steps[s.nextIdx].exId : s.exId;
+    stopAnim = WK.fig.animate($('.pstage svg'), EX[showId]);
+    updateTimer();
+    clearInterval(ticker); ticker = setInterval(tick, 200);
+  };
+
+  function finishRun() {
+    saveLogInputs();
+    clearInterval(ticker);
+    run.running = false;
+    keepAwake(false);
+    beep(990, 0.4);
+    buzz([200, 100, 200]);
+    go('finish');
+  }
+  VIEWS.finish = function () {
+    const sets = Object.values(run.sets).filter((x) => x.reps || x.weight);
+    const vol = sets.reduce((a, x) => a + (+x.reps || 0) * (+x.weight || 0), 0);
+    return `<header class="hero center"><div class="done">✓</div><h1>Nice work</h1><p class="sub">${esc(run.name)} · ${Math.round(run.activeSecs / 60)} min</p></header>
+      <div class="stats"><div><b>${sets.length}</b><small>rounds logged</small></div><div><b>${vol ? Math.round(vol) + ' kg' : '–'}</b><small>total lifted</small></div><div><b>${Object.keys(run.exNotes).length}</b><small>notes</small></div></div>
+      <section class="panel"><h3>How hard was it?</h3><div class="rpe">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<button data-act="rpe" data-v="${n}" class="${run.rpe === n ? 'on' : ''}">${n}</button>`).join('')}</div><p class="sub">1 is very easy, 10 is all-out.</p>
+      <div class="field"><label for="in-snote">Workout note</label><textarea id="in-snote" rows="3" placeholder="Energy, sleep, the gym, anything worth remembering…">${esc(run.note || '')}</textarea></div></section>
+      <div class="sticky"><button class="primary big" data-act="save">Save workout</button><button class="link danger" data-act="discard">Discard</button></div>`;
+  };
+
+  function saveRun() {
+    const n = $('#in-snote'); run.note = n ? n.value.trim() : run.note;
+    const sets = Object.keys(run.sets).map((k) => Object.assign({ step: +k }, run.sets[k])).filter((x) => x.reps || x.weight).sort((a, b) => a.step - b.step);
+    const rec = { id: run.id, tplId: run.tplId, name: run.name, minutes: run.minutes, equip: run.equip, cardio: run.cardio, startedAt: run.startedAt, finishedAt: new Date().toISOString(), activeSecs: Math.round(run.activeSecs), rpe: run.rpe || null, note: run.note || '', sets: sets.map((x) => ({ step: x.step, exId: x.exId, round: x.round, reps: x.reps, weight: x.weight })), exNotes: run.exNotes, synced: null };
+    sessions.push(rec);
+    saveSessions();
+    store.set('inprogress', null);
+    run = null;
+    st.tab = 'history';
+    go('history');
+    toast('Saved on this phone');
+    syncAll(true);
+  }
+
+  // ---------- sync ----------
+  function payload(s) {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const rows = s.sets.map((x) => ({
+      setId: s.id + '-' + x.step, exerciseId: x.exId, exercise: EX[x.exId] ? EX[x.exId].name : x.exId, round: x.round,
+      reps: x.reps === '' ? null : x.reps, weightKg: x.weight === '' ? null : x.weight, exerciseNote: (s.exNotes || {})[x.exId] || ''
+    }));
+    Object.keys(s.exNotes || {}).forEach((id) => {
+      if (!s.sets.some((x) => x.exId === id)) rows.push({ setId: s.id + '-note-' + id, exerciseId: id, exercise: EX[id] ? EX[id].name : id, round: null, reps: null, weightKg: null, exerciseNote: s.exNotes[id] });
+    });
+    return { id: s.id, startedAt: s.startedAt, finishedAt: s.finishedAt, timeZone: tz, workout: s.name, workoutId: s.tplId, plannedMin: s.minutes, activeMin: Math.round((s.activeSecs || 0) / 6) / 10, location: s.equip === 'gym' ? 'Gym' : 'No equipment', cardio: s.cardio || '', rpe: s.rpe, note: s.note, rows };
+  }
+  let syncing = false;
+  async function syncAll(quiet) {
+    if (syncing) return;
+    const setMsg = (m) => { st.syncMsg = m; const el = $('#sync-status'); if (el) el.textContent = m; if (!quiet) toast(m); };
+    if (!settings.syncUrl) { if (!quiet) setMsg('Add your sheet address in Settings first.'); return; }
+    const pend = sessions.filter((s) => !s.synced);
+    if (!pend.length) { if (!quiet) setMsg('Nothing waiting to sync.'); return; }
+    if (!navigator.onLine) { setMsg('Offline. ' + pend.length + ' workout(s) will sync when you are back online.'); return; }
+    syncing = true;
+    let ok = 0;
+    try {
+      for (const s of pend) {
+        const res = await fetch(settings.syncUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ key: settings.syncKey, action: 'session', session: payload(s) }) });
+        const j = await res.json();
+        if (!j.ok) throw new Error(j.error || 'The sheet refused the data');
+        s.synced = new Date().toISOString(); ok++; saveSessions();
+      }
+      setMsg('Synced ' + ok + ' workout' + (ok > 1 ? 's' : '') + ' to your sheet.');
+    } catch (e) {
+      setMsg((ok ? 'Synced ' + ok + ', then stopped: ' : 'Sync failed: ') + (e.message || 'no connection') + '. It will try again later.');
+    } finally {
+      syncing = false;
+      if (st.view === 'history') render();
+    }
+  }
+  async function testSync() {
+    const el = $('#sync-status');
+    const say = (m) => { st.syncMsg = m; if (el) el.textContent = m; };
+    if (!settings.syncUrl) return say('Add the web app address first.');
+    say('Checking…');
+    try {
+      const u = settings.syncUrl + (settings.syncUrl.indexOf('?') >= 0 ? '&' : '?') + 'action=ping&key=' + encodeURIComponent(settings.syncKey);
+      const j = await (await fetch(u)).json();
+      say(j.ok ? 'Connected to "' + (j.sheet || 'your sheet') + '".' : 'Reached the sheet, but ' + (j.error || 'the key does not match') + '.');
+    } catch (e) { say('Could not reach the sheet. Check the address and that you are online.'); }
+  }
+  window.addEventListener('online', () => syncAll(true));
+
+  // ---------- actions ----------
+  const ACT = {
+    tab: (d) => { st.tab = d.tab; go(d.tab); },
+    where: (d) => { settings.where = d.v; saveSettings(); render(); },
+    minutes: (d) => { settings.minutes = +d.v; saveSettings(); render(); },
+    cardio: (d) => { settings.cardio = d.v; saveSettings(); render(); },
+    open: (d) => { st.tpl = tplById(d.id); st.swaps = store.get('swaps.' + d.id, {}); go('preview'); },
+    back: () => { if (st.view === 'exercise' && st.from) { const f = st.from; st.from = null; go(f); } else go(st.tab === 'home' ? 'home' : st.tab); },
+    'back-preview': () => go('preview'),
+    ex: (d) => { st.from = st.view; go('exercise', { exId: d.id }); },
+    swap: (d) => go('swap', { swapFor: d.id }),
+    'pick-swap': (d) => { if (d.id === st.swapFor) delete st.swaps[st.swapFor]; else st.swaps[st.swapFor] = d.id; store.set('swaps.' + st.tpl.id, st.swaps); go('preview'); },
+    start: () => startWorkout(),
+    resume: () => resumeWorkout(),
+    install: async () => { if (installEvt) { installEvt.prompt(); await installEvt.userChoice; installEvt = null; render(); } },
+    pause: () => togglePause(),
+    next: () => nextStep(false),
+    prev: () => prevStep(),
+    adj: (d) => {
+      const i = $('#' + d.f); if (!i) return;
+      const step = d.f === 'in-weight' ? (+i.value >= 10 ? 2 : 1) : 1;
+      const base = i.value !== '' ? parseFloat(i.value) || 0 : +i.placeholder || 0;
+      const v = base + +d.d * step;
+      i.value = Math.max(0, Math.round(v * 2) / 2);
+      const box = $('#logbox'); if (box) box.dataset.touched = '1';
+      saveLogInputs();
+    },
+    same: (d) => { const i = $('#in-reps'); if (i) { i.value = d.v; saveLogInputs(); } },
+    quit: () => {
+      if (!confirm('End this workout now? You can save what you have done so far.')) return;
+      finishRun();
+    },
+    rpe: (d) => { run.rpe = +d.v; document.querySelectorAll('.rpe button').forEach((b) => b.classList.toggle('on', +b.dataset.v === run.rpe)); },
+    save: () => saveRun(),
+    discard: () => { if (!confirm('Discard this workout? It will not be saved.')) return; run = null; store.set('inprogress', null); st.tab = 'home'; go('home'); },
+    session: (d) => go('session', { sessionId: d.id }),
+    'del-session': (d) => { if (!confirm('Delete this workout from the phone? Rows already in your Google Sheet stay there.')) return; sessions = sessions.filter((s) => s.id !== d.id); saveSessions(); go('history'); },
+    lib: (d) => { st.libFilter = d.v; render(); },
+    sync: () => syncAll(false),
+    'test-sync': () => testSync(),
+    export: () => {
+      const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), sessions }, null, 1)], { type: 'application/json' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'workouts-backup-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+  };
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const f = ACT[el.dataset.act];
+    if (f) { e.preventDefault(); f(el.dataset, el, e); }
+  });
+  document.addEventListener('input', (e) => {
+    const k = e.target.dataset.in;
+    if (k) { settings[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value.trim(); saveSettings(); return; }
+    if (e.target.id === 'in-note2' && run) { const v = e.target.value.trim(); if (v) run.exNotes[e.target.dataset.ex] = v; else delete run.exNotes[e.target.dataset.ex]; persistRun(); }
+    else if (run && (e.target.id === 'in-reps' || e.target.id === 'in-weight' || e.target.id === 'in-note')) { if (e.target.id !== 'in-note') { const box = $('#logbox'); if (box) box.dataset.touched = '1'; } saveLogInputs(); }
+    if (e.target.id === 'in-snote' && run) run.note = e.target.value;
+  });
+  document.addEventListener('change', (e) => { const k = e.target.dataset.in; if (k && e.target.type === 'checkbox') { settings[k] = e.target.checked; saveSettings(); } });
+
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (st.view === 'home') render(); });
+
+  // Android back button: go back inside the app
+  window.addEventListener('popstate', () => {
+    history.pushState(null, '');
+    if (st.view === 'player') return;
+    if (['preview', 'exercise', 'session', 'swap'].indexOf(st.view) >= 0) ACT.back();
+  });
+  history.pushState(null, '');
+
+  // ---------- start ----------
+  WK.app = { render, go, st, settings, get sessions() { return sessions; }, get run() { return run; }, syncAll, payload, nextStep };
+  render();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  syncAll(true);
+})();
