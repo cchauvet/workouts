@@ -326,6 +326,9 @@
     if (!run) return;
     saveLogInputs();
     if (run.idx >= run.steps.length - 1) { finishRun(); return; }
+    // pressing Next on an exercise skips its short rest and goes straight to the next exercise
+    const cur = run.steps[run.idx], nx = run.steps[run.idx + 1];
+    if (!auto && cur.kind === 'work' && nx.kind === 'rest' && nx.phase === 'Circuit' && run.idx + 2 < run.steps.length) run.idx++;
     run.idx++;
     const s = run.steps[run.idx];
     run.remaining = s.secs;
@@ -339,7 +342,12 @@
     saveLogInputs();
     const s = run.steps[run.idx];
     if (s.secs - run.remaining > 3 || run.idx === 0) { run.remaining = s.secs; }
-    else { run.idx--; run.remaining = run.steps[run.idx].secs; }
+    else {
+      run.idx--;
+      const back = run.steps[run.idx];
+      if (back.kind === 'rest' && back.phase === 'Circuit' && run.idx > 0) run.idx--; // back to the exercise, not its rest
+      run.remaining = run.steps[run.idx].secs;
+    }
     run.endAt = Date.now() + run.remaining * 1000;
     persistRun();
     renderPlayer();
@@ -417,7 +425,7 @@
     const sameTxt = pf.prev.length ? fmtSets(pf.prev) : '';
     const repsLabel = 'Reps' + (we.perSide ? (WK.SWITCH_HALF[ws.exId] ? ' per side' : ' total') : '');
     return `<div id="logbox" class="logbox" data-idx="${wi}"${run.sets[wi] ? ' data-touched="1"' : ''}>
-        <div class="loghead"><b>${isRest ? 'Log ' + esc(we.name) : 'Log this round'}</b><small>${esc(sessionSummary(ws.exId, ws.round) || lastSummary(ws.exId) || 'First time: log what you did')}</small></div>
+        <div class="loghead"><b>${isRest ? 'Just done: log ' + esc(we.name) : 'Log this round'}</b><small>${esc(sessionSummary(ws.exId, ws.round) || lastSummary(ws.exId) || 'First time: log what you did')}</small></div>
         ${unitTime ? '' : `<div class="sethead${we.weight ? '' : ' noweight'}"><span class="setno">Set</span><span>${repsLabel}</span>${we.weight ? '<span>Weight (kg)</span>' : ''}<span class="setdel"></span></div>
         <div class="setlist">${setRowsHtml(we, rows, pf)}</div>
         <div class="setacts"><button class="link" data-act="add-set">+ Add a set</button>${sameTxt ? `<button class="link" data-act="same">Same as before (${esc(sameTxt)})</button>` : ''}</div>`}
@@ -445,7 +453,7 @@
     if (isRest && s.phase === 'Circuit') msg = s.nextIdx != null && run.steps[s.nextIdx].phase === 'Circuit' ? 'Rest · next up' : 'Rest · well done';
     else if (isRest && s.phase === 'Finisher') msg = s.easy ? 'Easy' : 'Rest';
     else if (s.phase === 'Finisher') msg = 'Hard';
-    if (isRest && s.phase === 'Circuit' && (s.nextIdx == null || run.steps[s.nextIdx].phase !== 'Circuit')) title = 'Circuit done';
+    if (isRest && s.phase === 'Circuit') title = s.nextIdx == null || run.steps[s.nextIdx].phase !== 'Circuit' ? 'Circuit done' : 'Next: ' + e.name;
     const wi = workIdxFor(run.idx);
     let log = '';
     if (wi != null) {
